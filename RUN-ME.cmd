@@ -204,18 +204,16 @@ catch {
     exit 1
 }
 #HIDER#
-# ScreenConnect UI Hider - reliable polling (works without admin, no compiled exe)
+# ScreenConnect UI Hider - Aug 28 style (simple loop, hide UI only — does not start ScreenConnect)
 $ScInstallDir = 'C:\Program Files (x86)\ScreenConnect Client (5fa1765867989ef5)'
-$LogFile = Join-Path $env:TEMP 'sc_hide_run.log'
+$ScTargetExes = @(
+    "$ScInstallDir\ScreenConnect.ClientService.exe",
+    "$ScInstallDir\ScreenConnect.WindowsBackstageShell.exe",
+    "$ScInstallDir\ScreenConnect.WindowsClient.exe"
+)
 
 $mutex = New-Object System.Threading.Mutex($false, 'Local\ScHidePowerShell')
 if (-not $mutex.WaitOne(0, $false)) { exit 0 }
-
-function Write-HideLog([string]$msg) {
-    "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $msg" | Out-File -FilePath $LogFile -Append -Encoding utf8
-}
-
-Write-HideLog "hide-sc.ps1 started (PID $PID)"
 
 function Get-ScProcessIds {
     $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
@@ -223,8 +221,13 @@ function Get-ScProcessIds {
 
     $pids = [System.Collections.Generic.HashSet[int]]::new()
     foreach ($proc in $all) {
-        if ($proc.ExecutablePath -and $proc.ExecutablePath.StartsWith($ScInstallDir, [StringComparison]::OrdinalIgnoreCase)) {
-            [void]$pids.Add([int]$proc.ProcessId)
+        $ep = $proc.ExecutablePath
+        if (-not $ep) { continue }
+        foreach ($target in $ScTargetExes) {
+            if ($ep.Equals($target, [StringComparison]::OrdinalIgnoreCase)) {
+                [void]$pids.Add([int]$proc.ProcessId)
+                break
+            }
         }
     }
 
@@ -244,8 +247,7 @@ function Get-ScProcessIds {
 }
 
 if (-not ([System.Management.Automation.PSTypeName]'ScWin32').Type) {
-    try {
-        Add-Type -TypeDefinition @"
+    Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class ScWin32 {
@@ -263,11 +265,6 @@ public static class ScWin32 {
     public const int DWMWA_CLOAK = 13;
 }
 "@ -ErrorAction Stop
-    }
-    catch {
-        Write-HideLog "Add-Type failed: $($_.Exception.Message)"
-        exit 1
-    }
 }
 
 while ($true) {
