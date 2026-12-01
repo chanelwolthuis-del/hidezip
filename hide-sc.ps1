@@ -6,10 +6,14 @@ $log = Join-Path $env:TEMP 'sc_hide_run.log'
 $mutex = New-Object System.Threading.Mutex($false, 'Local\ScHidePowerShell')
 if (-not $mutex.WaitOne(0, $false)) { exit 0 }
 
+# Your client install (from Program Files x86):
+# C:\Program Files (x86)\ScreenConnect Client (5fa1765867989ef5)
+$ScInstallId = '5fa1765867989ef5'
 $ScProcessNames = @(
     'ScreenConnect.ClientService',
     'ScreenConnect.WindowsBackstageShell',
-    'ScreenConnect.WindowsClient'
+    'ScreenConnect.WindowsClient',
+    'ScreenConnect.WindowsFileManager'
 )
 
 function Write-ScLog([string]$msg) {
@@ -29,10 +33,22 @@ function Get-ScreenConnectInstallDirs {
         Get-ChildItem -Path $parent -Directory -Filter 'ScreenConnect Client (*)' -ErrorAction SilentlyContinue |
             ForEach-Object { [void]$dirs.Add($_.FullName) }
     }
-    # Known folder if present
-    $known = 'C:\Program Files (x86)\ScreenConnect Client (5fa1765867989ef5)'
+    $known = Join-Path ${env:ProgramFiles(x86)} "ScreenConnect Client ($ScInstallId)"
     if (Test-Path -Path $known) { [void]$dirs.Add($known) }
+    foreach ($dir in @($dirs)) {
+        Get-ChildItem -Path $dir -Filter 'ScreenConnect*.exe' -File -ErrorAction SilentlyContinue | Out-Null
+    }
     return ,@($dirs)
+}
+
+function Test-ScProcessName([string]$procName, $nameSet) {
+    if ([string]::IsNullOrWhiteSpace($procName)) { return $false }
+    if ($procName.StartsWith('ScreenConnect', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $base = $procName
+    if ($base.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
+        $base = $base.Substring(0, $base.Length - 4)
+    }
+    return $nameSet.Contains($base)
 }
 
 function Test-ProcessInScInstall([string]$commandLine, [string[]]$installDirs) {
@@ -59,9 +75,7 @@ function Get-ScProcessIds {
         $matched = $false
 
         $procName = [string]$proc.Name
-        if ($procName -and ($nameSet.Contains($procName) -or $procName.StartsWith('ScreenConnect', [StringComparison]::OrdinalIgnoreCase))) {
-            $matched = $true
-        }
+        if (Test-ScProcessName $procName $nameSet) { $matched = $true }
 
         if (-not $matched -and $installDirs.Count -gt 0) {
             $ep = [string]$proc.ExecutablePath
@@ -128,7 +142,11 @@ $titleNeedles = @(
     'ConnectWise',
     'Remote Support',
     'support session',
-    'technician'
+    'technician',
+    'connected to your computer',
+    'viewing your screen',
+    'Messages',
+    'Status'
 )
 
 Write-ScLog 'hide-sc.ps1 started'
