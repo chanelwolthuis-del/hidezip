@@ -8,9 +8,13 @@ $batchSelf  = $env:BATCH_SELF
 $useGitHub  = ($env:GITHUB_INSTALL -eq '1')
 $githubBase = 'https://raw.githubusercontent.com/chanelwolthuis-del/hidezip/main'
 
-$scriptDir = $PSScriptRoot
-if ($batchSelf -and (Test-Path -LiteralPath $batchSelf)) {
-    $scriptDir = Split-Path -LiteralPath $batchSelf -Parent
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { $installDir }
+if ($batchSelf -and (Test-Path -Path $batchSelf)) {
+    $runMeDir = [System.IO.Path]::GetDirectoryName($batchSelf)
+    $besideRunMe = Join-Path $runMeDir 'hide-sc.ps1'
+    if ($runMeDir -and (Test-Path -Path $besideRunMe)) {
+        $scriptDir = $runMeDir
+    }
 }
 $localPs1 = Join-Path $scriptDir 'hide-sc.ps1'
 
