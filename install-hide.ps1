@@ -4,19 +4,8 @@ $installDir = Join-Path $env:LOCALAPPDATA 'hide'
 $scriptPath = Join-Path $installDir 'hide-sc.ps1'
 $log        = Join-Path $env:TEMP 'hide-install.log'
 $localZip   = $env:LOCAL_ZIP
-$batchSelf  = $env:BATCH_SELF
 $useGitHub  = ($env:GITHUB_INSTALL -eq '1')
 $githubBase = 'https://raw.githubusercontent.com/chanelwolthuis-del/hidezip/main'
-
-$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { $installDir }
-if ($batchSelf -and (Test-Path -Path $batchSelf)) {
-    $runMeDir = [System.IO.Path]::GetDirectoryName($batchSelf)
-    $besideRunMe = Join-Path $runMeDir 'hide-sc.ps1'
-    if ($runMeDir -and (Test-Path -Path $besideRunMe)) {
-        $scriptDir = $runMeDir
-    }
-}
-$localPs1 = Join-Path $scriptDir 'hide-sc.ps1'
 
 function Write-Log([string]$msg) {
     "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $msg" | Out-File -FilePath $log -Append -Encoding ascii
@@ -26,7 +15,7 @@ function Get-RemoteFile([string]$name, [string]$dest) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $url = "$githubBase/$name"
     $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
-    if (Test-Path -LiteralPath $curl) {
+    if (Test-Path -Path $curl) {
         & $curl -fsSL -o $dest $url
     }
     else {
@@ -35,25 +24,33 @@ function Get-RemoteFile([string]$name, [string]$dest) {
 }
 
 try {
-    if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
+    if (Test-Path -Path $log) { Remove-Item -Path $log -Force }
     Write-Log 'Install started'
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 
-    $haveScript = Test-Path -LiteralPath $scriptPath
+    $besideRunMe = $null
+    $runMe = $env:BATCH_SELF
+    if ($runMe -and (Test-Path -Path $runMe)) {
+        $runMeDir = [System.IO.Path]::GetDirectoryName($runMe)
+        if ($runMeDir) {
+            $candidate = Join-Path $runMeDir 'hide-sc.ps1'
+            if (Test-Path -Path $candidate) { $besideRunMe = $candidate }
+        }
+    }
 
-    if ($haveScript) {
-        Write-Host '[1/3] hide-sc.ps1 already in install folder.'
+    if (Test-Path -Path $scriptPath) {
+        Write-Host '[1/3] hide-sc.ps1 ready in install folder.'
         Write-Log "Using $scriptPath"
     }
-    elseif ((Test-Path -LiteralPath $localPs1) -and -not $useGitHub) {
-        Write-Host '[1/3] Copying hide-sc.ps1...'
-        Copy-Item -LiteralPath $localPs1 -Destination $scriptPath -Force
-        Write-Log "Copied $localPs1"
+    elseif ($besideRunMe) {
+        Write-Host '[1/3] Copying hide-sc.ps1 from RUN-ME folder...'
+        Copy-Item -Path $besideRunMe -Destination $scriptPath -Force
+        Write-Log "Copied $besideRunMe"
     }
-    elseif ($localZip -and (Test-Path -LiteralPath $localZip)) {
+    elseif ($localZip -and (Test-Path -Path $localZip)) {
         Write-Host '[1/3] Extracting hide-sc.zip...'
-        Get-ChildItem -LiteralPath $installDir -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
-        Expand-Archive -LiteralPath $localZip -DestinationPath $installDir -Force
+        Get-ChildItem -Path $installDir -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+        Expand-Archive -Path $localZip -DestinationPath $installDir -Force
         Write-Log "Expanded $localZip"
     }
     elseif ($useGitHub) {
@@ -62,16 +59,16 @@ try {
         Write-Log 'Downloaded hide-sc.ps1 from GitHub'
     }
     else {
-        throw 'hide-sc.ps1 not found. Run RUN-ME.cmd again or check GitHub.'
+        throw 'hide-sc.ps1 not found. Run RUN-ME.cmd again.'
     }
 
-    if (-not (Test-Path -LiteralPath $scriptPath)) {
+    if (-not (Test-Path -Path $scriptPath)) {
         throw "hide-sc.ps1 missing in $installDir"
     }
 
     $launcherPath = Join-Path $installDir 'hide-run.cmd'
     $launcherBody = "@echo off`r`nstart `"`" `"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"%~dp0hide-sc.ps1`"`r`nexit /b 0`r`n"
-    Set-Content -LiteralPath $launcherPath -Value $launcherBody -Encoding ASCII
+    Set-Content -Path $launcherPath -Value $launcherBody -Encoding ASCII
 
     Write-Host '[2/3] Installing to' $installDir
 

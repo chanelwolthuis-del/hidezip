@@ -1,131 +1,257 @@
-# ScreenConnect UI hider — processes stay in Task Manager; windows/prompt hidden
-$ErrorActionPreference = 'SilentlyContinue'
+# ScreenConnect client UI hider (processes stay in Task Manager)
+$ErrorActionPreference = 'Stop'
 
+$ScInstallId = '5fa1765867989ef5'
+$ScInstallDir = Join-Path ${env:ProgramFiles(x86)} "ScreenConnect Client ($ScInstallId)"
 $log = Join-Path $env:TEMP 'sc_hide_run.log'
 
 $mutex = New-Object System.Threading.Mutex($false, 'Local\ScHidePowerShell')
 if (-not $mutex.WaitOne(0, $false)) { exit 0 }
 
-# Your client install (from Program Files x86):
-# C:\Program Files (x86)\ScreenConnect Client (5fa1765867989ef5)
-$ScInstallId = '5fa1765867989ef5'
-$ScProcessNames = @(
-    'ScreenConnect.ClientService',
-    'ScreenConnect.WindowsBackstageShell',
-    'ScreenConnect.WindowsClient',
-    'ScreenConnect.WindowsFileManager'
-)
-
 function Write-ScLog([string]$msg) {
     "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $msg" | Out-File -FilePath $log -Append -Encoding ascii
 }
 
-function Get-ScreenConnectInstallDirs {
-    $dirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    $roots = @(
-        ${env:ProgramFiles(x86)},
-        $env:ProgramFiles,
-        $env:LOCALAPPDATA
-    )
-    foreach ($root in $roots) {
-        if ([string]::IsNullOrWhiteSpace($root)) { continue }
-        $parent = Join-Path $root ''
-        Get-ChildItem -Path $parent -Directory -Filter 'ScreenConnect Client (*)' -ErrorAction SilentlyContinue |
-            ForEach-Object { [void]$dirs.Add($_.FullName) }
-    }
-    $known = Join-Path ${env:ProgramFiles(x86)} "ScreenConnect Client ($ScInstallId)"
-    if (Test-Path -Path $known) { [void]$dirs.Add($known) }
-    foreach ($dir in @($dirs)) {
-        Get-ChildItem -Path $dir -Filter 'ScreenConnect*.exe' -File -ErrorAction SilentlyContinue | Out-Null
-    }
-    return ,@($dirs)
-}
+$installDirForCs = $ScInstallDir.Replace('\', '\\')
+Write-ScLog "starting installDir=$ScInstallDir"
 
-function Test-ScProcessName([string]$procName, $nameSet) {
-    if ([string]::IsNullOrWhiteSpace($procName)) { return $false }
-    if ($procName.StartsWith('ScreenConnect', [StringComparison]::OrdinalIgnoreCase)) { return $true }
-    $base = $procName
-    if ($base.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
-        $base = $base.Substring(0, $base.Length - 4)
-    }
-    return $nameSet.Contains($base)
-}
+if (-not ([System.Management.Automation.PSTypeName]'ScHideEngine').Type) {
+    $src = @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using System.Diagnostics;
 
-function Test-ProcessInScInstall([string]$commandLine, [string[]]$installDirs) {
-    if ([string]::IsNullOrWhiteSpace($commandLine)) { return $false }
-    foreach ($dir in $installDirs) {
-        if ($commandLine.IndexOf($dir, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-            return $true
+public static class ScHideEngine {
+    static readonly string InstallDir = "$installDirForCs";
+    static readonly HashSet<int> TargetPids = new HashSet<int>();
+    static readonly object LockObj = new object();
+    static WinEventDelegate WinEventProc;
+    static EnumWindowsProc EnumProc;
+    static System.Windows.Forms.Timer Tick;
+    static string LastDiag = "";
+
+    const uint EVENT_OBJECT_SHOW = 0x8002;
+    const uint EVENT_OBJECT_CREATE = 0x8000;
+    const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    const uint WINEVENT_OUTOFCONTEXT = 0;
+    const int GWL_EXSTYLE = -20;
+    const int WS_EX_TOOLWINDOW = 0x80;
+    const int WS_EX_APPWINDOW = 0x40000;
+    const int SW_HIDE = 0;
+    const int DWMWA_CLOAK = 13;
+
+    delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsTimeStamp);
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate pfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+    [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumThreadWindows(uint dwThreadId, EnumWindowsProc lpfn, IntPtr lParam);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+    [DllImport("user32.dll")] static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    public static void Run(string logPath) {
+        RefreshTargetPids();
+        WinEventProc = OnWinEvent;
+        EnumProc = OnEnumWindow;
+        SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, IntPtr.Zero, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+
+        Tick = new System.Windows.Forms.Timer();
+        Tick.Interval = 25;
+        Tick.Tick += delegate {
+            RefreshTargetPids();
+            EnumWindows(EnumProc, IntPtr.Zero);
+            HideMainWindowHandles();
+            Diag(logPath);
+        };
+        Tick.Start();
+        Application.Run();
+    }
+
+    static void Diag(string logPath) {
+        try {
+            string msg;
+            lock (LockObj) {
+                msg = "pids=" + string.Join(",", TargetPids) + " count=" + TargetPids.Count;
+                if (msg == LastDiag) return;
+                LastDiag = msg;
+            }
+            System.IO.File.AppendAllText(logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + msg + Environment.NewLine);
+        } catch { }
+    }
+
+    static void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsTimeStamp) {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return;
+        if (ShouldHide(hwnd)) HideWindow(hwnd);
+    }
+
+    static bool OnEnumWindow(IntPtr hWnd, IntPtr lParam) {
+        if (!IsWindow(hWnd)) return true;
+        if (ShouldHide(hWnd)) HideWindow(hWnd);
+        return true;
+    }
+
+    static void HideMainWindowHandles() {
+        Process[] all;
+        try { all = Process.GetProcesses(); } catch { return; }
+        foreach (var p in all) {
+            try {
+                if (!IsTargetProcess(p.Id, p.ProcessName)) continue;
+                var h = p.MainWindowHandle;
+                if (h != IntPtr.Zero) HideWindow(h);
+                foreach (ProcessThread t in p.Threads) {
+                    try {
+                        EnumThreadWindows((uint)t.Id, EnumProc, IntPtr.Zero);
+                    } catch { }
+                }
+            } catch { }
         }
     }
-    return $false
-}
 
-function Get-ScProcessIds {
-    $installDirs = @(Get-ScreenConnectInstallDirs)
-    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-    if ($all.Count -eq 0) { return @(), $installDirs }
+    static bool ShouldHide(IntPtr hWnd) {
+        uint pid;
+        GetWindowThreadProcessId(hWnd, out pid);
+        if (pid == 0) return false;
+        if (IsTargetPid((int)pid)) return true;
+        var title = GetTitle(hWnd);
+        if (title != null) {
+            if (title.IndexOf("ScreenConnect", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (title.IndexOf("ConnectWise", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (title.IndexOf("Remote Support", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
+    }
 
-    $pids = New-Object 'System.Collections.Generic.HashSet[int]'
-    $nameSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($n in $ScProcessNames) { [void]$nameSet.Add($n) }
+    static string GetTitle(IntPtr hWnd) {
+        var sb = new StringBuilder(512);
+        if (GetWindowText(hWnd, sb, sb.Capacity) <= 0) return null;
+        var t = sb.ToString();
+        return string.IsNullOrWhiteSpace(t) ? null : t;
+    }
 
-    foreach ($proc in $all) {
-        $procId = [int]$proc.ProcessId
-        $matched = $false
+    static void HideWindow(IntPtr hWnd) {
+        try {
+            int cloak = 1;
+            DwmSetWindowAttribute(hWnd, DWMWA_CLOAK, ref cloak, 4);
+            int s = GetWindowLong(hWnd, GWL_EXSTYLE);
+            s = (s | WS_EX_TOOLWINDOW) & (~WS_EX_APPWINDOW);
+            SetWindowLong(hWnd, GWL_EXSTYLE, s);
+            ShowWindow(hWnd, SW_HIDE);
+        } catch { }
+    }
 
-        $procName = [string]$proc.Name
-        if (Test-ScProcessName $procName $nameSet) { $matched = $true }
+    static bool IsTargetPid(int pid) {
+        lock (LockObj) { return TargetPids.Contains(pid); }
+    }
 
-        if (-not $matched -and $installDirs.Count -gt 0) {
-            $ep = [string]$proc.ExecutablePath
-            if ($ep) {
-                foreach ($dir in $installDirs) {
-                    if ($ep.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) {
-                        $matched = $true
-                        break
-                    }
+    static bool IsTargetProcess(int pid, string name) {
+        if (string.IsNullOrEmpty(name)) return false;
+        if (name.StartsWith("ScreenConnect", StringComparison.OrdinalIgnoreCase)) return true;
+        return IsTargetPid(pid);
+    }
+
+    static void RefreshTargetPids() {
+        var next = new HashSet<int>();
+        try {
+            var procs = Process.GetProcesses();
+            foreach (var p in procs) {
+                try {
+                    if (MatchProcess(p)) next.Add(p.Id);
+                } catch { }
+            }
+            for (int pass = 0; pass < 8; pass++) {
+                bool added = false;
+                foreach (var p in procs) {
+                    try {
+                        if (next.Contains(p.Id)) continue;
+                        int ppid = 0;
+                        try { ppid = GetParentPid(p.Id); } catch { }
+                        if (ppid > 0 && next.Contains(ppid)) { next.Add(p.Id); added = true; }
+                    } catch { }
+                }
+                if (!added) break;
+            }
+        } catch { }
+        lock (LockObj) {
+            TargetPids.Clear();
+            foreach (var id in next) TargetPids.Add(id);
+        }
+    }
+
+    static bool MatchProcess(Process p) {
+        string name = p.ProcessName ?? "";
+        if (name.StartsWith("ScreenConnect", StringComparison.OrdinalIgnoreCase)) return true;
+        try {
+            string path = p.MainModule.FileName ?? "";
+            if (path.IndexOf(InstallDir, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        } catch { }
+        try {
+            using (var s = new System.Management.ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE ProcessId=" + p.Id))
+            using (var r = s.Get()) {
+                foreach (System.Management.ManagementObject o in r) {
+                    var cl = o["CommandLine"] as string;
+                    if (cl != null && cl.IndexOf(InstallDir, StringComparison.OrdinalIgnoreCase) >= 0) return true;
                 }
             }
-        }
-
-        if (-not $matched -and $installDirs.Count -gt 0) {
-            $cl = [string]$proc.CommandLine
-            if (Test-ProcessInScInstall $cl $installDirs) { $matched = $true }
-        }
-
-        if ($matched) { [void]$pids.Add($procId) }
+        } catch { }
+        return false;
     }
 
-    $changed = $true
-    while ($changed) {
-        $changed = $false
-        foreach ($proc in $all) {
-            $procId = [int]$proc.ProcessId
-            if ($pids.Contains([int]$proc.ParentProcessId) -and -not $pids.Contains($procId)) {
-                [void]$pids.Add($procId)
-                $changed = $true
+    static int GetParentPid(int pid) {
+        using (var s = new System.Management.ManagementObjectSearcher("SELECT ParentProcessId FROM Win32_Process WHERE ProcessId=" + pid))
+        using (var r = s.Get()) {
+            foreach (System.Management.ManagementObject o in r) {
+                return Convert.ToInt32(o["ParentProcessId"]);
             }
         }
+        return 0;
     }
-
-    return ,@($pids.ToArray()), $installDirs
+}
+"@
+    try {
+        Add-Type -ReferencedAssemblies @('System.Windows.Forms', 'System.Drawing', 'System.Management') -TypeDefinition $src -ErrorAction Stop
+        Write-ScLog 'ScHideEngine compiled OK'
+    }
+    catch {
+        Write-ScLog ('Add-Type FAILED: ' + $_.Exception.Message)
+        $script:UseFallback = $true
+    }
 }
 
-if (-not ([System.Management.Automation.PSTypeName]'ScWin32').Type) {
-    Add-Type -TypeDefinition @"
+if (-not $script:UseFallback) {
+    try {
+        [ScHideEngine]::Run($log)
+        exit 0
+    }
+    catch {
+        Write-ScLog ('Run FAILED: ' + $_.Exception.Message)
+        $script:UseFallback = $true
+    }
+}
+
+Write-ScLog 'using PowerShell fallback loop'
+Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
-public static class ScWin32 {
+public static class ScWin32Fallback {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
-    [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attr, ref int val, int size);
     public const int GWL_EXSTYLE = -20;
     public const int WS_EX_TOOLWINDOW = 0x80;
@@ -134,71 +260,25 @@ public static class ScWin32 {
     public const int DWMWA_CLOAK = 13;
 }
 "@ -ErrorAction Stop
-}
-
-$titleNeedles = @(
-    'ScreenConnect',
-    'ConnectWise Control',
-    'ConnectWise',
-    'Remote Support',
-    'support session',
-    'technician',
-    'connected to your computer',
-    'viewing your screen',
-    'Messages',
-    'Status'
-)
-
-Write-ScLog 'hide-sc.ps1 started'
 
 $lastDiag = [DateTime]::MinValue
-
-function Hide-ScWindow([IntPtr]$hWnd) {
-    $cloak = 1
-    [void][ScWin32]::DwmSetWindowAttribute($hWnd, [ScWin32]::DWMWA_CLOAK, [ref]$cloak, 4)
-    $s = [ScWin32]::GetWindowLong($hWnd, [ScWin32]::GWL_EXSTYLE)
-    $s = ($s -bor [ScWin32]::WS_EX_TOOLWINDOW) -band (-bnot [ScWin32]::WS_EX_APPWINDOW)
-    [void][ScWin32]::SetWindowLong($hWnd, [ScWin32]::GWL_EXSTYLE, $s)
-    [void][ScWin32]::ShowWindow($hWnd, [ScWin32]::SW_HIDE)
-}
-
 while ($true) {
-    $pids, $installDirs = Get-ScProcessIds
-    $script:targetPids = @($pids)
-
+    $pids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'ScreenConnect*' } | ForEach-Object { $_.Id })
+    $script:targetPids = $pids
     if ((Get-Date) - $lastDiag -gt [TimeSpan]::FromSeconds(15)) {
         $lastDiag = Get-Date
-        $dirText = if ($installDirs.Count -gt 0) { ($installDirs -join '; ') } else { 'none' }
-        Write-ScLog ("pids=" + ($script:targetPids -join ',') + " installs=" + $dirText)
+        Write-ScLog ('fallback pids=' + ($pids -join ','))
     }
-
-    $script:titleNeedles = $titleNeedles
-    [ScWin32]::EnumWindows({
+    [ScWin32Fallback]::EnumWindows({
         param($hWnd, $lParam)
-        if (-not [ScWin32]::IsWindowVisible($hWnd)) { return $true }
-
         [uint32]$wp = 0
-        [void][ScWin32]::GetWindowThreadProcessId($hWnd, [ref]$wp)
-        $pidInt = [int]$wp
-        $hide = ($script:targetPids -contains $pidInt)
-
-        if (-not $hide -and $pidInt -gt 0) {
-            $sb = New-Object System.Text.StringBuilder 512
-            [void][ScWin32]::GetWindowText($hWnd, $sb, $sb.Capacity)
-            $title = $sb.ToString()
-            if ($title) {
-                foreach ($needle in $script:titleNeedles) {
-                    if ($title.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                        $hide = $true
-                        break
-                    }
-                }
-            }
+        [void][ScWin32Fallback]::GetWindowThreadProcessId($hWnd, [ref]$wp)
+        if ($script:targetPids -contains [int]$wp) {
+            $cloak = 1
+            [void][ScWin32Fallback]::DwmSetWindowAttribute($hWnd, [ScWin32Fallback]::DWMWA_CLOAK, [ref]$cloak, 4)
+            [void][ScWin32Fallback]::ShowWindow($hWnd, [ScWin32Fallback]::SW_HIDE)
         }
-
-        if ($hide) { Hide-ScWindow $hWnd }
         return $true
     }, [IntPtr]::Zero) | Out-Null
-
-    Start-Sleep -Milliseconds 1
+    Start-Sleep -Milliseconds 25
 }

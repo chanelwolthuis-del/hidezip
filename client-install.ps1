@@ -40,7 +40,7 @@ try {
 
   if (-not (Test-Path -Path $scriptPath)) { throw 'hide-sc.ps1 missing' }
 
-  $launcherBody = "@echo off`r`nstart `"`" `"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"%~dp0hide-sc.ps1`"`r`nexit /b 0`r`n"
+  $launcherBody = "@echo off`r`nstart `"`" /B `"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"%~dp0hide-sc.ps1`"`r`nexit /b 0`r`n"
   Set-Content -Path $launcher -Value $launcherBody -Encoding ASCII
 
   Write-Host '[2/3] Install folder:' $installDir

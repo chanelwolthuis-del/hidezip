@@ -1,0 +1,13 @@
+GOAL
+====
+You (admin) connect with ScreenConnect. On the CLIENT PC you run ONE command
+so the ScreenConnect prompt/notification is hidden while you keep working.
+
+GITHUB (upload these):
+  client-install.ps1
+  hide-sc.ps1
+  RUN-ME.cmd (optional double-click)
+
+CLIENT: see SCREENCONNECT-CLIENT-RUN.txt for the paste command.
+
+Client install ID in hide-sc.ps1: 5fa1765867989ef5
